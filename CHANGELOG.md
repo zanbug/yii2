@@ -1,5 +1,11 @@
 # Changelog — zanbug/yii2
 
+## 2.0.7 — 2026-12-29
+
+Security hardening (requires zanbug/php-sdk ^2.0.8):
+- Query test runs in a read-only transaction with a statement timeout (MySQL: `START TRANSACTION READ ONLY`; PostgreSQL: `SET TRANSACTION READ ONLY` + `SET LOCAL statement_timeout`), always rolled back, and never on a replica connection. Skipped while the app has its own open transaction.
+- Error details from the database are no longer sent back, only the error class and SQLSTATE (done by the core).
+
 ## 2.0.4 — 2026-10-15
 
 - Core 2.0.4 ilə eyni versiya: manual auto-update ext-zip olmadan (tar.gz) işləyir və yanında qurulmuş adapteri də yeniləyir. Adapter kodu dəyişməyib.

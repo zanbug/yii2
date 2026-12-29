@@ -20,7 +20,7 @@ use yii\base\BootstrapInterface;
 class Bootstrap implements BootstrapInterface
 {
     /** Package version, reported in the SDK ping (keep in step with the core's Zanbug::VERSION). */
-    const VERSION = '2.0.4';
+    const VERSION = '2.0.7';
 
     /**
      * @param \yii\base\Application $app
@@ -192,8 +192,9 @@ class Bootstrap implements BootstrapInterface
     /**
      * Let the Zanbug panel re-run one of this app's own captured SELECTs and
      * report the timing, so a developer can confirm an index actually helped.
-     * Runs on Yii's own connection inside a transaction that is always rolled
-     * back, and returns only the row COUNT — no row data ever leaves here.
+     * Runs on Yii's own (primary) connection inside a transaction that is always
+     * rolled back (READ ONLY with a statement timeout on MySQL/PostgreSQL), and
+     * returns only the row COUNT — no row data ever leaves here.
      *
      * @param \yii\base\Application $app
      * @return void
@@ -212,7 +213,43 @@ class Bootstrap implements BootstrapInterface
             }
 
             Zanbug::setQueryRunner(function ($sql, array $bindings, $returnRows = false) use ($db) {
-                $transaction = $db->beginTransaction();
+                // Never on a replica: the SELECT must run on the connection that
+                // holds the read-only transaction. Yii 2.0.36+ calls it
+                // enableReplicas (enableSlaves is a deprecated alias there).
+                $replicaFlag = property_exists($db, 'enableReplicas') ? 'enableReplicas' : 'enableSlaves';
+                $replicas = $db->$replicaFlag;
+                $db->$replicaFlag = false;
+
+                $transaction = null;
+                $mode = 'api';
+                try {
+                    // READ ONLY + statement timeout where the driver allows it. Only
+                    // when the app has no open transaction of its own (a raw START
+                    // TRANSACTION would commit it on MySQL) and only with a core that
+                    // already has the helper (the core may be older than this adapter).
+                    if (method_exists('Zanbug\\Sdk\\Support\\QueryTester', 'openReadOnly') && $db->getTransaction() === null) {
+                        $mode = \Zanbug\Sdk\Support\QueryTester::openReadOnly($db->getDriverName(), function ($statement) use ($db) {
+                            $db->open();
+                            if (@$db->pdo->exec($statement) === false) {
+                                throw new \RuntimeException('statement failed');
+                            }
+                        }, function () use ($db, &$transaction) {
+                            $transaction = $db->beginTransaction();
+                        });
+                        if ($mode === null) {
+                            throw new \RuntimeException('could not open a transaction for the query test');
+                        }
+                    } else {
+                        $transaction = $db->beginTransaction();
+                    }
+                } catch (\Exception $e) {
+                    $db->$replicaFlag = $replicas;
+                    throw $e;
+                } catch (\Throwable $e) {
+                    $db->$replicaFlag = $replicas;
+                    throw $e;
+                }
+
                 try {
                     $rows = $db->createCommand($sql, $bindings)->queryAll();
                     if (!is_array($rows)) {
@@ -226,10 +263,18 @@ class Bootstrap implements BootstrapInterface
                     throw $e;
                 } finally {
                     try {
-                        $transaction->rollBack();
+                        if ($mode === 'raw') {
+                            // Opened behind Yii's back, so there is no Transaction object.
+                            @$db->pdo->exec('ROLLBACK');
+                        } elseif ($transaction !== null) {
+                            $transaction->rollBack();
+                        }
                     } catch (\Exception $e) {
                         // Nothing was written; a failed rollback is not fatal.
+                    } catch (\Throwable $e) {
+                        // Same for engine errors.
                     }
+                    $db->$replicaFlag = $replicas;
                 }
             });
         } catch (\Exception $e) {
